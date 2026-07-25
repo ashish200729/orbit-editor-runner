@@ -1,0 +1,150 @@
+import { createServer, type Server as HttpServer } from 'node:http';
+import { WebSocketServer, type WebSocket } from 'ws';
+import { parseEnvelope, type Envelope } from '../protocol/index.js';
+import type { Transport, TransportHandlers, TransportSession } from './types.js';
+import { randomBytes } from 'node:crypto';
+
+class WsSession implements TransportSession {
+	readonly id: string;
+	readonly remoteAddress?: string;
+	private ws: WebSocket;
+
+	constructor(ws: WebSocket, remoteAddress?: string) {
+		this.id = `ws_${randomBytes(8).toString('hex')}`;
+		this.ws = ws;
+		this.remoteAddress = remoteAddress;
+	}
+
+	send(envelope: Envelope): void {
+		if (this.ws.readyState === this.ws.OPEN) {
+			this.ws.send(JSON.stringify(envelope));
+		}
+	}
+
+	close(code = 1000, reason = 'bye'): void {
+		this.ws.close(code, reason);
+	}
+}
+
+export interface DirectWsOptions {
+	host: string;
+	port: number;
+	path?: string;
+}
+
+/**
+ * Direct mode: editor ↔ runner WebSocket (no relay).
+ * Pairing does not require Orbit cloud login.
+ */
+export class DirectWebSocketTransport implements Transport {
+	readonly mode = 'direct' as const;
+	private wss: WebSocketServer | null = null;
+	private httpServer: HttpServer | null = null;
+	private sessions = new Map<string, WsSession>();
+	private handlers: TransportHandlers;
+	private opts: DirectWsOptions;
+
+	constructor(opts: DirectWsOptions, handlers: TransportHandlers) {
+		this.opts = opts;
+		this.handlers = handlers;
+	}
+
+	async start(): Promise<void> {
+		this.httpServer = createServer((_req, res) => {
+			res.writeHead(200, { 'Content-Type': 'text/plain' });
+			res.end('orbit-runner websocket — use WS upgrade\n');
+		});
+
+		this.wss = new WebSocketServer({
+			server: this.httpServer,
+			path: this.opts.path ?? '/ws',
+			maxPayload: 2 * 1024 * 1024,
+			perMessageDeflate: false,
+		});
+
+		this.wss.on('connection', (ws, req) => {
+			const remoteAddress = req.socket.remoteAddress;
+			const existingForAddress = [...this.sessions.values()].filter(s => s.remoteAddress === remoteAddress).length;
+			if (existingForAddress >= 10) {
+				ws.close(1013, 'too many connections');
+				return;
+			}
+			const session = new WsSession(ws, remoteAddress);
+			this.sessions.set(session.id, session);
+			this.handlers.onConnection(session);
+
+			// Serialize handlers per socket so overlapping async messages cannot
+			// race session auth/subscription/task state.
+			let messageChain: Promise<void> = Promise.resolve();
+			ws.on('message', (data) => {
+				messageChain = messageChain.then(async () => {
+					if (!this.sessions.has(session.id)) return;
+					try {
+						const raw = JSON.parse(data.toString('utf8'));
+						const envelope = parseEnvelope(raw);
+						await this.handlers.onMessage(session, envelope);
+					} catch (err) {
+						const message = err instanceof Error ? err.message : String(err);
+						session.send({
+							protocol: 'orbit-runner-protocol/1',
+							type: 'error',
+							id: crypto.randomUUID(),
+							ts: Date.now(),
+							payload: {
+								code: 'BAD_MESSAGE',
+								message,
+								retriable: false,
+							},
+						});
+						this.handlers.onError?.(session, err instanceof Error ? err : new Error(message));
+					}
+				}).catch(() => {
+					/* prior handler errors already reported */
+				});
+			});
+
+			ws.on('close', () => {
+				this.sessions.delete(session.id);
+				this.handlers.onClose(session);
+			});
+
+			ws.on('error', (err) => {
+				this.handlers.onError?.(session, err);
+			});
+		});
+
+		await new Promise<void>((resolve, reject) => {
+			this.httpServer!.listen(this.opts.port, this.opts.host, () => resolve());
+			this.httpServer!.on('error', reject);
+		});
+	}
+
+	async stop(): Promise<void> {
+		for (const s of this.sessions.values()) {
+			s.close(1001, 'server shutting down');
+		}
+		this.sessions.clear();
+		await new Promise<void>((resolve) => {
+			this.wss?.close(() => resolve());
+			if (!this.wss) resolve();
+		});
+		await new Promise<void>((resolve, reject) => {
+			this.httpServer?.close((err) => (err ? reject(err) : resolve()));
+			if (!this.httpServer) resolve();
+		});
+		this.wss = null;
+		this.httpServer = null;
+	}
+
+	broadcast(envelope: Envelope, filter?: (session: TransportSession) => boolean): void {
+		for (const s of this.sessions.values()) {
+			if (!filter || filter(s)) s.send(envelope);
+		}
+	}
+
+	getSession(id: string): TransportSession | undefined {
+		return this.sessions.get(id);
+	}
+}
+
+export type { Transport, TransportHandlers, TransportSession } from './types.js';

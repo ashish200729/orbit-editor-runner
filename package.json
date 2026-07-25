@@ -1,0 +1,54 @@
+{
+  "name": "@orbit/runner",
+  "version": "0.1.0",
+  "description": "Self-hosted remote agent runner for Orbit Editor",
+  "license": "Apache-2.0",
+  "type": "module",
+  "engines": {
+    "node": ">=20.18.2"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ashish200729/orbit-editor-runner.git"
+  },
+  "keywords": [
+    "orbit",
+    "orbit-editor",
+    "self-hosted",
+    "agent-runner",
+    "ai-coding-agent",
+    "byok",
+    "docker"
+  ],
+  "bin": {
+    "orbit-runner": "./dist/cli.js"
+  },
+  "main": "./dist/index.js",
+  "scripts": {
+    "build": "tsc",
+    "dev": "tsx src/cli.ts start",
+    "start": "node dist/cli.js start",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@hono/node-server": "^1.14.1",
+    "better-sqlite3": "^11.9.1",
+    "dockerode": "^4.0.6",
+    "hono": "^4.7.7",
+    "js-yaml": "^4.1.0",
+    "ws": "^8.18.1",
+    "zod": "^3.24.2"
+  },
+  "devDependencies": {
+    "@types/better-sqlite3": "^7.6.13",
+    "@types/dockerode": "^3.3.38",
+    "@types/js-yaml": "^4.0.9",
+    "@types/node": "^20.17.30",
+    "@types/ws": "^8.18.1",
+    "tsx": "^4.19.3",
+    "typescript": "^5.8.3",
+    "vitest": "^3.1.1"
+  }
+}

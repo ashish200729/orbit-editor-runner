@@ -1,0 +1,47 @@
+services:
+  runner:
+    build: .
+    container_name: orbit-runner
+    restart: unless-stopped
+    ports:
+      # Loopback-only by default. Put an authenticated TLS reverse proxy in front for remote access.
+      - "127.0.0.1:7420:7420"
+      - "127.0.0.1:7421:7421"
+    environment:
+      ORBIT_RUNNER_DATA_DIR: /data
+      ORBIT_RUNNER_WORKSPACES_DIR: /workspaces
+      # Docker daemon bind source. Set this to an absolute host directory in .env.
+      ORBIT_RUNNER_WORKSPACES_HOST_DIR: "${ORBIT_RUNNER_WORKSPACES_HOST_DIR:?Set an absolute host workspace path in .env}"
+      ORBIT_RUNNER_BIND: 0.0.0.0
+      ORBIT_RUNNER_HTTP_PORT: 7420
+      ORBIT_RUNNER_WS_PORT: 7421
+      # Required even though ports publish on loopback: a reverse proxy can expose them.
+      ORBIT_RUNNER_DASHBOARD_SETUP_TOKEN: "${ORBIT_RUNNER_DASHBOARD_SETUP_TOKEN:?Generate a bootstrap token with openssl rand -hex 32}"
+      # Generate and set in a real deployment:
+      # ORBIT_RUNNER_MASTER_KEY: "${ORBIT_RUNNER_MASTER_KEY}"
+      # ORBIT_RUNNER_SESSION_SECRET: "${ORBIT_RUNNER_SESSION_SECRET}"
+      DOCKER_HOST: unix:///var/run/docker.sock
+    volumes:
+      - runner-data:/data
+      # Must be the same absolute host path supplied above so task containers can bind it.
+      - "${ORBIT_RUNNER_WORKSPACES_HOST_DIR:?Set an absolute host workspace path in .env}:/workspaces"
+      # HOST-EQUIVALENT TRUST DECISION:
+      # Mounting docker.sock into the RUNNER DAEMON lets it create task containers.
+      # This is equivalent to root on the Docker host for the operator who chooses it.
+      # NEVER mount docker.sock into task containers (the daemon never does).
+      - /var/run/docker.sock:/var/run/docker.sock
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:7420/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))",
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
+volumes:
+  runner-data:

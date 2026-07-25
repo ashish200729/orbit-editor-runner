@@ -1,0 +1,93 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Orbit Runner</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="bg"></div>
+  <main class="shell">
+    <header class="brand">
+      <div class="mark" aria-hidden="true"></div>
+      <div>
+        <h1>Orbit Runner</h1>
+        <p class="tag">Local · Self-hosted Runner</p>
+      </div>
+    </header>
+
+    <section id="view-loading" class="panel">Loading…</section>
+
+    <section id="view-setup" class="panel hidden">
+      <h2>First-time setup</h2>
+      <p>Set a dashboard password. Provider API keys stay on this runner — encrypted at rest.</p>
+      <form id="setup-form">
+        <label>Password (min 8 characters)
+          <input type="password" name="password" minlength="8" required autocomplete="new-password" />
+        </label>
+        <label id="setup-token-label" class="hidden">Setup token
+          <input type="password" name="setupToken" autocomplete="off" placeholder="Required when runner is not on localhost" />
+        </label>
+        <button type="submit">Create dashboard</button>
+        <p id="setup-error" class="error"></p>
+      </form>
+    </section>
+
+    <section id="view-login" class="panel hidden">
+      <h2>Sign in</h2>
+      <form id="login-form">
+        <label>Password
+          <input type="password" name="password" required autocomplete="current-password" />
+        </label>
+        <button type="submit">Sign in</button>
+        <p id="login-error" class="error"></p>
+      </form>
+    </section>
+
+    <section id="view-app" class="hidden">
+      <div class="grid">
+        <article class="panel">
+          <h2>Pairing</h2>
+          <p>Generate a one-time code for Orbit Editor. Direct/LAN mode does <strong>not</strong> require Orbit login.</p>
+          <button id="btn-pair" type="button">Generate pairing code</button>
+          <div id="pair-box" class="pair-box hidden">
+            <div id="pair-code" class="pair-code"></div>
+            <p id="pair-meta" class="muted"></p>
+          </div>
+        </article>
+
+        <article class="panel">
+          <h2>Model providers</h2>
+          <p>Providers are detected automatically and synced from <strong>Orbit Editor → Settings → Copy provider to this runner</strong>. There's nothing to configure here — keys stay encrypted on this runner and the editor only sends model selection.</p>
+          <div class="hint-chip">
+            <span class="dot" aria-hidden="true"></span>
+            Managed from Orbit Editor
+          </div>
+        </article>
+
+        <article class="panel span-2">
+          <div class="row">
+            <h2>Tasks</h2>
+            <button id="btn-refresh" type="button" class="ghost">Refresh</button>
+          </div>
+          <div id="task-list" class="table"></div>
+        </article>
+
+        <article class="panel">
+          <h2>Devices</h2>
+          <ul id="device-list" class="list"></ul>
+        </article>
+
+        <article class="panel danger">
+          <h2>Emergency stop</h2>
+          <p>Cancel all active tasks and stop labeled task containers.</p>
+          <button id="btn-stop" type="button" class="danger">Emergency stop</button>
+          <button id="btn-logout" type="button" class="ghost">Sign out</button>
+        </article>
+      </div>
+    </section>
+  </main>
+  <script src="/app.js" type="module"></script>
+</body>
+</html>
