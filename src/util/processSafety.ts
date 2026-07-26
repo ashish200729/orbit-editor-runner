@@ -97,10 +97,30 @@ const RECOVERABLE_ERROR_CODES = new Set([
 	'ETIMEDOUT',
 	'EHOSTUNREACH',
 	'ENETUNREACH',
+	// Docker socket disappearing/reappearing on the host must not kill every
+	// in-flight task. Fail the affected Docker call; keep the daemon up.
+	'ENOENT',
+	'EACCES',
+	'EPERM',
+	'EIO',
 	'ERR_STREAM_DESTROYED',
 	'ERR_STREAM_WRITE_AFTER_END',
+	'ERR_SOCKET_CONNECTION_TIMEOUT',
 	'ERR_SOCKET_DTLS_INVALID_STATE',
 ]);
+
+/**
+ * True when an exception is a transient I/O / Docker-socket fault that must
+ * never take the daemon down. Exported so isolator callers can share the rule.
+ */
+export function isRecoverableProcessError(err: unknown): boolean {
+	const code = errorCode(err);
+	if (code && RECOVERABLE_ERROR_CODES.has(code)) return true;
+	const message = err instanceof Error ? err.message : String(err);
+	// dockerode often wraps sock failures without a Node `code`.
+	return /docker|ECONNREFUSED|socket hang up|connect ENOENT|\/var\/run\/docker\.sock/i.test(message)
+		&& /ECONN|ENOENT|EACCES|EPERM|hang up|EPIPE|refused|not running|cannot connect/i.test(message);
+}
 
 function errorCode(err: unknown): string | undefined {
 	if (typeof err === 'object' && err !== null && 'code' in err) {
@@ -174,9 +194,9 @@ export function installProcessSafetyNets(opts: ProcessSafetyOptions): ProcessSaf
 
 	const onUncaughtException = (err: unknown): void => {
 		note(err);
-		const code = errorCode(err);
-		if (code && RECOVERABLE_ERROR_CODES.has(code)) {
+		if (isRecoverableProcessError(err)) {
 			stats.recoveredExceptions++;
+			const code = errorCode(err) ?? 'io';
 			console.error(
 				`[orbit-runner] recovered from transient ${code} (task execution continues): ${summarizeError(err)}`,
 			);

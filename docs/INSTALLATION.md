@@ -63,3 +63,18 @@ Volumes:
 Terminate TLS in front of HTTP `7420` and WS `7421` for remote access. Orbit Editor rejects
 unencrypted `ws://` runner URLs unless they are loopback; use `wss://` even when a VPN protects
 the network path, because provider provisioning sends credentials over the paired transport.
+
+## Do not rebuild while tasks are running
+
+`docker compose up --build` and `docker stop` send **SIGTERM** to the runner. That ends every
+in-flight task (they fail with a clear “runner stopped” message — they are **not** cancelled
+from Orbit). Prefer:
+
+```bash
+docker compose up -d          # no rebuild
+# or
+docker compose logs -f        # Ctrl+C here only stops following logs; the container keeps running
+```
+
+Compose uses `stop_grace_period: 2m` so a deliberate stop can drain containers before Docker
+SIGKILLs the process.

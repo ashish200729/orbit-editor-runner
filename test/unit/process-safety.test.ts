@@ -81,6 +81,16 @@ describe('summarizeError', () => {
 	});
 });
 
+describe('isRecoverableProcessError', () => {
+	it('treats Docker socket faults as recoverable even without a Node code', async () => {
+		const { isRecoverableProcessError } = await import('../../src/util/processSafety.js');
+		const err = new Error('connect ENOENT /var/run/docker.sock');
+		expect(isRecoverableProcessError(err)).toBe(true);
+		expect(isRecoverableProcessError(Object.assign(new Error('x'), { code: 'ENOENT' }))).toBe(true);
+		expect(isRecoverableProcessError(new Error('syntax error in config'))).toBe(false);
+	});
+});
+
 describe('installProcessSafetyNets', () => {
 	it('swallows unhandled rejections instead of letting Node exit', () => {
 		const journal = new ShutdownJournal(dir);

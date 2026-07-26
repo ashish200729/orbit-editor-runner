@@ -30,6 +30,29 @@ import { describeShutdown, ShutdownJournal, summarizeError } from './util/proces
 import { clearTaskTodos } from './tools/index.js';
 import { rmSync, statSync } from 'node:fs';
 
+/** User-facing reason when the daemon itself is going away mid-task. */
+function interruptReasonForCause(cause: 'signal' | 'crash' | 'emergency'): string {
+	switch (cause) {
+		case 'crash':
+			return 'The Self-hosted Runner crashed while this task was running. This was not cancelled from Orbit — resubmit to continue.';
+		case 'emergency':
+			return 'The Self-hosted Runner was stopped by an emergency shutdown while this task was running. Resubmit to continue.';
+		default:
+			return 'The Self-hosted Runner stopped while this task was running (deploy, restart, or host signal such as docker compose up --build / docker stop). This was not cancelled from Orbit — resubmit to continue.';
+	}
+}
+
+function isInfrastructureInterruptReason(reason: string): boolean {
+	const err = reason.toLowerCase();
+	return (
+		err.includes('self-hosted runner stopped')
+		|| err.includes('self-hosted runner crashed')
+		|| err.includes('runner shutting down')
+		|| err.includes('emergency shutdown')
+		|| err.includes('docker compose up --build')
+	);
+}
+
 class ProtocolAccessError extends Error {
 	constructor(
 		readonly code: 'TASK_NOT_FOUND' | 'UNAUTHORIZED',
@@ -197,17 +220,15 @@ export class RunnerDaemon {
 			isolator: this.isolator,
 			startedAt: this.startedAt,
 			dockerOk: this.dockerOk,
-				onEmergencyStop: async () => {
+			onEmergencyStop: async () => {
 				const active = this.tasks.listActive();
-				for (const task of active) {
-					this.cancelTask(task.taskId, 'emergency stop');
-				}
+				this.interruptActiveTasks('emergency');
 				const containers = await this.isolator.emergencyStopLabeled(this.config.runnerId);
-					return { tasks: active.length, containers };
-				},
-				onCancelTask: (taskId) => this.cancelTask(taskId, 'cancelled from dashboard'),
-				onRevokeDevice: (deviceId) => this.revokeDevice(deviceId),
-				onRevokeAllDevices: () => this.revokeAllDevices(),
+				return { tasks: active.length, containers };
+			},
+			onCancelTask: (taskId) => this.cancelTask(taskId, 'cancelled from dashboard'),
+			onRevokeDevice: (deviceId) => this.revokeDevice(deviceId),
+			onRevokeAllDevices: () => this.revokeAllDevices(),
 		});
 
 		this.httpServer = serve({
@@ -266,10 +287,14 @@ export class RunnerDaemon {
 	/**
 	 * @param opts.recordShutdown Pass false when the shutdown journal already
 	 * describes a crash, so draining does not overwrite it with a clean stop.
+	 * @param opts.cause Distinguishes operator signal vs crash. Infrastructure
+	 * stops must NEVER surface as CANCELLED — that reads as the user canceling
+	 * from Orbit when they did nothing of the sort.
 	 */
-	async stop(opts: { recordShutdown?: boolean } = {}): Promise<void> {
+	async stop(opts: { recordShutdown?: boolean; cause?: 'signal' | 'crash' | 'emergency' } = {}): Promise<void> {
 		if (this.stopping) return;
 		this.stopping = true;
+		const cause = opts.cause ?? 'signal';
 		if (opts.recordShutdown !== false) {
 			this.journal.write({ reason: 'clean' });
 		}
@@ -279,9 +304,7 @@ export class RunnerDaemon {
 		this.queueRequeueTimers.clear();
 		this.queueRequeueCount.clear();
 		await this.transport?.stop();
-		for (const task of this.tasks.listActive()) {
-			try { this.cancelTask(task.taskId, 'runner shutting down'); } catch { /* best effort */ }
-		}
+		this.interruptActiveTasks(cause);
 		await this.isolator.emergencyStopLabeled(this.config.runnerId).catch(() => 0);
 		await Promise.allSettled([...this.activeExecutions.values()]);
 		await this.httpClose?.().catch(() => undefined);
@@ -293,6 +316,34 @@ export class RunnerDaemon {
 		this.events.close();
 		this.secrets.close();
 		this.providers.close();
+	}
+
+	/**
+	 * Ends every non-terminal task because the *runner* is going away — not
+	 * because the user cancelled. Uses FAILED (or LOST when FAILED is illegal)
+	 * so the editor never shows "Remote task cancelled".
+	 */
+	private interruptActiveTasks(cause: 'signal' | 'crash' | 'emergency'): void {
+		const reason = interruptReasonForCause(cause);
+		for (const task of this.tasks.listActive()) {
+			try {
+				this.cancelFlags.set(task.taskId, true);
+				this.taskAbortControllers.get(task.taskId)?.abort(reason);
+				if (task.containerId) void this.isolator.destroy(task.containerId).catch(() => undefined);
+				this.resolvePendingApprovalsForTask(task.taskId, reason);
+				const target = canTransition(task.state, 'FAILED')
+					? 'FAILED'
+					: canTransition(task.state, 'LOST')
+						? 'LOST'
+						: null;
+				if (!target) continue;
+				const before = task.state;
+				this.tasks.transition(task.taskId, target, reason);
+				this.emitState(task.taskId, before, target, reason);
+			} catch {
+				/* best effort during drain */
+			}
+		}
 	}
 
 	private onConnection(session: TransportSession): void {
@@ -1303,10 +1354,20 @@ export class RunnerDaemon {
 				}
 			} else if (result.status === 'cancelled') {
 				const before = this.tasks.get(taskId);
-				if (before && before.state !== 'CANCELLED') {
-					// Reuse cancelTask so WAITING_FOR_APPROVAL (and other direct-cancel
-					// states) emit before → CANCELLED without a fake CANCELLING hop.
-					this.cancelTask(taskId, 'cancelled');
+				// Infrastructure drain already moved the task to FAILED/LOST with a
+				// precise reason. Do not overwrite that as CANCELLED — it would make
+				// the editor say the user cancelled when they did not.
+				if (before && !['CANCELLED', 'FAILED', 'LOST', 'TIMED_OUT', 'COMPLETED'].includes(before.state)) {
+					const abortReason = this.taskAbortControllers.get(taskId)?.signal.reason;
+					const reason = typeof abortReason === 'string' && abortReason.trim()
+						? abortReason
+						: 'cancelled';
+					if (isInfrastructureInterruptReason(reason) && canTransition(before.state, 'FAILED')) {
+						this.tasks.transition(taskId, 'FAILED', reason);
+						this.emitState(taskId, before.state, 'FAILED', reason);
+					} else {
+						this.cancelTask(taskId, reason);
+					}
 				}
 		} else if (result.status === 'failed') {
 			this.tasks.transition(taskId, 'FINALIZING');
@@ -1323,18 +1384,17 @@ export class RunnerDaemon {
 			const message = err instanceof Error ? err.message : String(err);
 			try {
 				const t = this.tasks.get(taskId);
-				if (t && t.state !== 'FAILED' && t.state !== 'CANCELLED') {
+				if (t && !['FAILED', 'CANCELLED', 'LOST', 'TIMED_OUT', 'COMPLETED'].includes(t.state)) {
 					const from = t.state;
+					const reason = isInfrastructureInterruptReason(message) ? message : message;
 					if (timedOut && canTransition(t.state, 'TIMED_OUT')) {
 						this.tasks.transition(taskId, 'TIMED_OUT', 'Task exceeded its configured time limit');
-					} else if (t.state === 'RUNNING' || t.state === 'PREPARING_WORKSPACE' || t.state === 'PROVISIONING') {
-						this.tasks.transition(taskId, 'FAILED', message);
-					} else if (t.state === 'ASSIGNED' || t.state === 'QUEUED') {
-						this.tasks.transition(taskId, 'FAILED', message);
+					} else if (canTransition(t.state, 'FAILED')) {
+						this.tasks.transition(taskId, 'FAILED', reason);
 					}
 					const after = this.tasks.get(taskId)?.state;
 					if (after === 'FAILED' || after === 'TIMED_OUT') {
-						this.emitState(taskId, from, after, after === 'TIMED_OUT' ? 'Task exceeded its configured time limit' : message);
+						this.emitState(taskId, from, after, after === 'TIMED_OUT' ? 'Task exceeded its configured time limit' : reason);
 					}
 				}
 			} catch {

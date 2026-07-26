@@ -40,7 +40,7 @@ async function main(): Promise<void> {
 			installProcessSafetyNets({
 				journal,
 				onFatal: async () => {
-					await daemon?.stop({ recordShutdown: false });
+					await daemon?.stop({ recordShutdown: false, cause: 'crash' });
 				},
 			});
 
@@ -53,19 +53,22 @@ async function main(): Promise<void> {
 
 			const activeDaemon = daemon;
 			let shuttingDown = false;
-			const shutdown = async () => {
+			const shutdown = async (signal: string) => {
 				if (shuttingDown) return;
 				shuttingDown = true;
-				console.log('\n[orbit-runner] shutting down…');
+				console.log(`\n[orbit-runner] shutting down (${signal})…`);
+				console.log(
+					'[orbit-runner] Tip: `docker compose up --build` and `docker stop` send this signal and end in-flight tasks. Prefer `docker compose up -d` without rebuild while tasks are running.',
+				);
 				try {
-					await activeDaemon.stop();
+					await activeDaemon.stop({ cause: 'signal' });
 				} catch (err) {
 					console.error(`[orbit-runner] shutdown error: ${summarizeError(err)}`);
 				}
 				process.exit(0);
 			};
-			process.on('SIGINT', () => void shutdown());
-			process.on('SIGTERM', () => void shutdown());
+			process.on('SIGINT', () => void shutdown('SIGINT'));
+			process.on('SIGTERM', () => void shutdown('SIGTERM'));
 			return;
 		}
 		default:

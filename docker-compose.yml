@@ -3,6 +3,9 @@ services:
     build: .
     container_name: orbit-runner
     restart: unless-stopped
+    # Give in-flight tasks time to abort containers cleanly. Docker's default
+    # ~10s often SIGKILLs mid-drain during `compose up --build` / `compose stop`.
+    stop_grace_period: 2m
     ports:
       # Loopback-only by default. Put an authenticated TLS reverse proxy in front for remote access.
       - "127.0.0.1:7420:7420"
