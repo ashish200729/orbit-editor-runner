@@ -20,6 +20,40 @@ export interface TaskContainer {
 	workspacePath: string;
 }
 
+/** Aggregated `docker pull` progress across all layers of an image. */
+export interface ImagePullProgress {
+	image: string;
+	status: string;
+	downloadedBytes: number;
+	totalBytes: number;
+	/** 0..1, only once Docker has reported sizes for at least one layer. */
+	ratio?: number;
+	layers: number;
+	completedLayers: number;
+}
+
+/** Incremental output from a command running inside a task container. */
+export interface ExecOutputChunk {
+	stream: 'stdout' | 'stderr';
+	text: string;
+}
+
+export interface ExecOptions {
+	cwd?: string;
+	env?: Record<string, string>;
+	timeoutMs?: number;
+	/** Called as output arrives, so callers can stream instead of waiting for exit. */
+	onOutput?: (chunk: ExecOutputChunk) => void;
+}
+
+export interface ExecResult {
+	exitCode: number;
+	stdout: string;
+	stderr: string;
+	/** True when the command was killed for exceeding `timeoutMs`. */
+	timedOut?: boolean;
+}
+
 // The full Bookworm image intentionally includes Git and standard build tooling used by
 // patch generation and coding tasks. The slim image does not reliably include Git.
 const DEFAULT_IMAGE = 'node:20.18.2-bookworm';
@@ -56,6 +90,110 @@ export class DockerIsolator {
 
 	isAvailable(): boolean {
 		return this.available === true;
+	}
+
+	/** The image task containers run on, unless a repo config overrides it. */
+	get defaultImage(): string {
+		return DEFAULT_IMAGE;
+	}
+
+	async hasImage(image: string): Promise<boolean> {
+		try {
+			await this.docker.getImage(image).inspect();
+			return true;
+		} catch {
+			return false;
+		}
+	}
+
+	/**
+	 * Pulls the task image if it is not present locally.
+	 *
+	 * Without this, the first task on a fresh host fails with a bare "No such
+	 * image" from the Docker API. The image is ~1 GB, so a first pull can take
+	 * minutes on a small VPS — progress is reported rather than left silent.
+	 *
+	 * @returns whether a pull actually happened.
+	 */
+	async ensureImage(
+		image: string = DEFAULT_IMAGE,
+		onProgress?: (progress: ImagePullProgress) => void,
+	): Promise<boolean> {
+		if (await this.hasImage(image)) return false;
+
+		onProgress?.({
+			image,
+			status: 'Downloading task image',
+			downloadedBytes: 0,
+			totalBytes: 0,
+			layers: 0,
+			completedLayers: 0,
+		});
+
+		const stream = await this.docker.pull(image);
+		const layerCurrent = new Map<string, number>();
+		const layerTotal = new Map<string, number>();
+		const doneLayers = new Set<string>();
+		let lastEmit = 0;
+
+		await new Promise<void>((resolve, reject) => {
+			this.docker.modem.followProgress(
+				stream,
+				(err: Error | null) => (err ? reject(err) : resolve()),
+				(event: {
+					id?: string;
+					status?: string;
+					progressDetail?: { current?: number; total?: number };
+				}) => {
+					if (!onProgress) return;
+					const id = event.id;
+					if (id) {
+						const current = event.progressDetail?.current;
+						const total = event.progressDetail?.total;
+						if (typeof current === 'number') layerCurrent.set(id, current);
+						if (typeof total === 'number' && total > 0) layerTotal.set(id, total);
+						const status = event.status ?? '';
+						if (status === 'Download complete' || status === 'Pull complete' || status === 'Already exists') {
+							doneLayers.add(id);
+							const total2 = layerTotal.get(id);
+							if (total2) layerCurrent.set(id, total2);
+						}
+					}
+
+					// Docker emits progress per chunk per layer; throttle so a slow link
+					// does not flood the event log and the editor's socket.
+					const now = Date.now();
+					if (now - lastEmit < 400) return;
+					lastEmit = now;
+
+					let downloaded = 0;
+					for (const v of layerCurrent.values()) downloaded += v;
+					let total = 0;
+					for (const v of layerTotal.values()) total += v;
+
+					onProgress({
+						image,
+						status: event.status ?? 'Downloading task image',
+						downloadedBytes: downloaded,
+						totalBytes: total,
+						ratio: total > 0 ? Math.min(1, downloaded / total) : undefined,
+						layers: layerTotal.size,
+						completedLayers: doneLayers.size,
+					});
+				},
+			);
+		});
+
+		onProgress?.({
+			image,
+			status: 'Task image ready',
+			downloadedBytes: 0,
+			totalBytes: 0,
+			ratio: 1,
+			layers: layerTotal.size,
+			completedLayers: layerTotal.size,
+		});
+		return true;
 	}
 
 	async createTaskContainer(
@@ -119,8 +257,8 @@ export class DockerIsolator {
 	async exec(
 		containerId: string,
 		command: string[],
-		opts: { cwd?: string; env?: Record<string, string>; timeoutMs?: number } = {},
-	): Promise<{ exitCode: number; stdout: string; stderr: string }> {
+		opts: ExecOptions = {},
+	): Promise<ExecResult> {
 		const container = this.docker.getContainer(containerId);
 		const timeoutMs = opts.timeoutMs ?? 120_000;
 		const timeoutSeconds = Math.max(1, Math.ceil(timeoutMs / 1000));
@@ -138,9 +276,10 @@ export class DockerIsolator {
 		});
 
 		const stream = await exec.start({ hijack: true, stdin: false });
-		const { stdout, stderr } = await new Promise<{
+		const { stdout, stderr, timedOut } = await new Promise<{
 			stdout: string;
 			stderr: string;
+			timedOut: boolean;
 		}>((resolve, reject) => {
 			const chunksOut: Buffer[] = [];
 			const chunksErr: Buffer[] = [];
@@ -148,50 +287,59 @@ export class DockerIsolator {
 			let stderrBytes = 0;
 			const maxOutputBytes = 4 * 1024 * 1024;
 			let settled = false;
-			const timer = setTimeout(() => {
-				if (settled) return;
-				settled = true;
-				stream.destroy();
-				// Prefer killing the exec session; avoid destroying the whole task container
-				// so the agent loop can recover or fail the single command cleanly.
-				void exec.resize({}).catch(() => undefined);
-				reject(new Error(`exec timed out after ${timeoutMs}ms`));
-			}, timeoutMs + 2_000);
 
-			this.docker.modem.demuxStream(
-				stream,
-				{
-					write: (chunk: Buffer, _enc: unknown, cb: () => void) => {
-					const remaining = maxOutputBytes - stdoutBytes;
-					if (remaining > 0) {
-						const kept = Buffer.from(chunk).subarray(0, remaining);
-						chunksOut.push(kept);
-						stdoutBytes += kept.length;
+			const collect = (
+				target: Buffer[],
+				which: 'stdout' | 'stderr',
+			) => (chunk: Buffer, _enc: unknown, cb: () => void) => {
+				const used = which === 'stdout' ? stdoutBytes : stderrBytes;
+				const remaining = maxOutputBytes - used;
+				if (remaining > 0) {
+					const kept = Buffer.from(chunk).subarray(0, remaining);
+					target.push(kept);
+					if (which === 'stdout') stdoutBytes += kept.length;
+					else stderrBytes += kept.length;
+					// Stream as it arrives. Buffering until exit is what made long
+					// commands look frozen with no output in the editor.
+					if (opts.onOutput) {
+						try {
+							opts.onOutput({ stream: which, text: kept.toString('utf8') });
+						} catch {
+							// A misbehaving consumer must not abort the command.
+						}
 					}
-						cb();
-					},
-				} as NodeJS.WritableStream,
-				{
-					write: (chunk: Buffer, _enc: unknown, cb: () => void) => {
-					const remaining = maxOutputBytes - stderrBytes;
-					if (remaining > 0) {
-						const kept = Buffer.from(chunk).subarray(0, remaining);
-						chunksErr.push(kept);
-						stderrBytes += kept.length;
-					}
-						cb();
-					},
-				} as NodeJS.WritableStream,
-			);
+				}
+				cb();
+			};
 
-			stream.on('end', () => {
-				if (settled) return;
+			const finish = (wasTimeout: boolean) => {
 				settled = true;
 				clearTimeout(timer);
 				resolve({
 					stdout: Buffer.concat(chunksOut).toString('utf8') + (stdoutBytes >= maxOutputBytes ? '\n[stdout truncated]' : ''),
 					stderr: Buffer.concat(chunksErr).toString('utf8') + (stderrBytes >= maxOutputBytes ? '\n[stderr truncated]' : ''),
+					timedOut: wasTimeout,
 				});
+			};
+
+			// GNU `timeout` inside the container is the primary killer. This outer
+			// timer only fires if the Docker stream itself wedges, so treat it as a
+			// timeout result rather than throwing away output already collected.
+			const timer = setTimeout(() => {
+				if (settled) return;
+				stream.destroy();
+				finish(true);
+			}, timeoutMs + 2_000);
+
+			this.docker.modem.demuxStream(
+				stream,
+				{ write: collect(chunksOut, 'stdout') } as unknown as NodeJS.WritableStream,
+				{ write: collect(chunksErr, 'stderr') } as unknown as NodeJS.WritableStream,
+			);
+
+			stream.on('end', () => {
+				if (settled) return;
+				finish(false);
 			});
 			stream.on('error', (err) => {
 				if (settled) return;
@@ -201,9 +349,22 @@ export class DockerIsolator {
 			});
 		});
 
-		const inspect = await exec.inspect();
+		if (timedOut) {
+			return {
+				exitCode: 124,
+				stdout,
+				stderr: stderr
+					? `${stderr}\n[command timed out after ${timeoutMs}ms]`
+					: `[command timed out after ${timeoutMs}ms]`,
+				timedOut: true,
+			};
+		}
+
+		// A destroyed or racing stream can leave ExitCode null while the process is
+		// still reaping; treat "no reported code" as success only if it exited.
+		const inspect = await exec.inspect().catch(() => null);
 		return {
-			exitCode: inspect.ExitCode ?? 1,
+			exitCode: inspect?.ExitCode ?? (inspect?.Running ? 1 : 0),
 			stdout,
 			stderr,
 		};
@@ -253,8 +414,8 @@ export class LocalProcessIsolator {
 	async exec(
 		_containerId: string,
 		command: string[],
-		opts: { cwd?: string; env?: Record<string, string>; timeoutMs?: number } = {},
-	): Promise<{ exitCode: number; stdout: string; stderr: string }> {
+		opts: ExecOptions = {},
+	): Promise<ExecResult> {
 		const { spawn } = await import('node:child_process');
 		return new Promise((resolve, reject) => {
 			const sanitizedEnv: NodeJS.ProcessEnv = {
@@ -270,18 +431,42 @@ export class LocalProcessIsolator {
 			});
 			let stdout = '';
 			let stderr = '';
+			let timedOut = false;
 			const timer = setTimeout(() => {
+				timedOut = true;
 				child.kill('SIGKILL');
-				reject(new Error('exec timed out'));
 			}, opts.timeoutMs ?? 120_000);
+			const emit = (stream: 'stdout' | 'stderr', text: string) => {
+				if (!opts.onOutput) return;
+				try {
+					opts.onOutput({ stream, text });
+				} catch {
+					// A misbehaving consumer must not abort the command.
+				}
+			};
 			child.stdout.on('data', (d) => {
-				stdout += d.toString();
+				const text = d.toString();
+				stdout += text;
+				emit('stdout', text);
 			});
 			child.stderr.on('data', (d) => {
-				stderr += d.toString();
+				const text = d.toString();
+				stderr += text;
+				emit('stderr', text);
 			});
 			child.on('close', (code) => {
 				clearTimeout(timer);
+				if (timedOut) {
+					resolve({
+						exitCode: 124,
+						stdout,
+						stderr: stderr
+							? `${stderr}\n[command timed out after ${opts.timeoutMs ?? 120_000}ms]`
+							: `[command timed out after ${opts.timeoutMs ?? 120_000}ms]`,
+						timedOut: true,
+					});
+					return;
+				}
 				resolve({ exitCode: code ?? 1, stdout, stderr });
 			});
 			child.on('error', (err) => {
@@ -289,6 +474,18 @@ export class LocalProcessIsolator {
 				reject(err);
 			});
 		});
+	}
+
+	get defaultImage(): string {
+		return 'local-process';
+	}
+
+	async hasImage(): Promise<boolean> {
+		return true;
+	}
+
+	async ensureImage(): Promise<boolean> {
+		return false;
 	}
 
 	async destroy(_containerId: string): Promise<void> {

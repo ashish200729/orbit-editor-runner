@@ -137,6 +137,17 @@ export async function preflightRemote(
 }
 
 /**
+ * Coarse stages of workspace preparation, reported so the editor can show what
+ * the runner is doing. Cloning a large repository over a slow link is the
+ * single longest step before an agent produces any output.
+ */
+export type WorkspacePrepareStage =
+	| { phase: 'clone'; repoUrl: string; branch?: string }
+	| { phase: 'fetch'; commit: string }
+	| { phase: 'checkout'; ref: string }
+	| { phase: 'ready' };
+
+/**
  * Clone exact GitHub/GitLab repo (branch and/or commit).
  * Runs on the runner host into workspacesDir; container bind-mounts the result.
  * Host git hooks are always disabled.
@@ -149,6 +160,7 @@ export async function prepareWorkspace(
 	deadlineAt?: number,
 	signal?: AbortSignal,
 	credentialedRepositories: readonly string[] = [],
+	onProgress?: (stage: WorkspacePrepareStage) => void,
 ): Promise<PreparedWorkspace> {
 	assertAllowedRemote(git);
 	const normalizedRepo = normalizeRepoUrl(git.repoUrl);
@@ -167,6 +179,7 @@ export async function prepareWorkspace(
 	cloneArgs.push(git.repoUrl, dest);
 
 	if (!existsSync(join(dest, '.git'))) {
+		onProgress?.({ phase: 'clone', repoUrl: git.repoUrl, branch: git.branch });
 		try {
 			await runGitStep(git, mayUseHostCredentials, cloneArgs, undefined, deadlineAt, signal);
 		} catch (err) {
@@ -179,19 +192,24 @@ export async function prepareWorkspace(
 
 	if (git.commit) {
 		const commit = git.commit;
+		onProgress?.({ phase: 'fetch', commit });
 		try {
 			await runGitStep(git, mayUseHostCredentials, ['fetch', '--depth', '1', 'origin', commit], dest, deadlineAt, signal);
 		} catch {
 			if (signal?.aborted) throw new Error('Workspace preparation cancelled');
 			await runGitStep(git, mayUseHostCredentials, ['fetch', 'origin', commit], dest, deadlineAt, signal);
 		}
+		onProgress?.({ phase: 'checkout', ref: commit });
 		await runGitStep(git, mayUseHostCredentials, ['checkout', '--force', commit], dest, deadlineAt, signal);
 	} else if (git.branch) {
+		onProgress?.({ phase: 'checkout', ref: git.branch });
 		await runGitStep(git, mayUseHostCredentials, ['checkout', git.branch], dest, deadlineAt, signal);
 	} else {
+		onProgress?.({ phase: 'checkout', ref: 'default branch' });
 		await runGitStep(git, mayUseHostCredentials, ['checkout'], dest, deadlineAt, signal);
 	}
 
+	onProgress?.({ phase: 'ready' });
 	return inspectPreparedWorkspace(dest, loadRunnerConfig);
 }
 

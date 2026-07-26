@@ -1,5 +1,5 @@
 import { resolve } from 'node:path';
-import type { Isolator } from '../isolation/index.js';
+import type { ExecOutputChunk, Isolator } from '../isolation/index.js';
 import { evaluatePermission, type AutoApproveSettings } from '../policies/index.js';
 import { matchGlob } from './glob.js';
 import {
@@ -271,6 +271,68 @@ const GrepTool: ToolDefinition = {
 	},
 };
 
+/** Coalescing window for live shell output, in milliseconds. */
+const SHELL_OUTPUT_FLUSH_MS = 250;
+/** Bytes of buffered output that force an early flush. */
+const SHELL_OUTPUT_FLUSH_BYTES = 8 * 1024;
+/** Upper bound on live chunks per command, so a chatty build cannot flood clients. */
+const SHELL_OUTPUT_MAX_CHUNKS = 400;
+
+/**
+ * Batches container output into periodic events.
+ *
+ * Raw Docker chunks arrive far too often to forward one-for-one, but waiting
+ * for the command to exit is what made long-running commands render as an empty
+ * box in the editor. Coalescing gives live feedback at a sane event rate.
+ */
+function createOutputRelay(emit: (chunk: ExecOutputChunk) => void): {
+	push: (chunk: ExecOutputChunk) => void;
+	end: () => void;
+} {
+	const pending: Record<'stdout' | 'stderr', string> = { stdout: '', stderr: '' };
+	let timer: ReturnType<typeof setTimeout> | null = null;
+	let emitted = 0;
+	let truncated = false;
+
+	const flush = (): void => {
+		if (timer) {
+			clearTimeout(timer);
+			timer = null;
+		}
+		for (const stream of ['stdout', 'stderr'] as const) {
+			const text = pending[stream];
+			if (!text) continue;
+			pending[stream] = '';
+			if (emitted >= SHELL_OUTPUT_MAX_CHUNKS) {
+				if (!truncated) {
+					truncated = true;
+					emit({ stream, text: '\n[live output truncated — full output follows on completion]\n' });
+				}
+				continue;
+			}
+			emitted++;
+			emit({ stream, text });
+		}
+	};
+
+	return {
+		push(chunk: ExecOutputChunk): void {
+			pending[chunk.stream] += chunk.text;
+			if (pending.stdout.length + pending.stderr.length >= SHELL_OUTPUT_FLUSH_BYTES) {
+				flush();
+				return;
+			}
+			if (!timer) {
+				timer = setTimeout(flush, SHELL_OUTPUT_FLUSH_MS);
+				timer.unref?.();
+			}
+		},
+		end(): void {
+			flush();
+		},
+	};
+}
+
 const ShellTool: ToolDefinition = {
 	name: 'Shell',
 	description: `Run a shell command inside the isolated task container.
@@ -294,19 +356,24 @@ cwd defaults to the workspace root unless working_directory is set (prefer relat
 			const command = String(args.command);
 			const requestedTimeout = Number(args.block_until_ms) || 30_000;
 			const timeoutMs = Math.max(1, Math.min(requestedTimeout, 120_000, ctx.deadlineAt - Date.now()));
-			ctx.onEvent?.('shell.start', { command });
+			ctx.onEvent?.('shell.start', { command, timeoutMs });
+			const flushOutput = createOutputRelay((chunk) => ctx.onEvent?.('shell.output', chunk));
 			const result = await ctx.isolator.exec(
 				ctx.containerId,
 				['bash', '-lc', command],
-				{ cwd, timeoutMs },
+				{ cwd, timeoutMs, onOutput: flushOutput.push },
 			);
+			flushOutput.end();
 			ctx.onEvent?.('shell.end', {
 				exitCode: result.exitCode,
+				timedOut: result.timedOut === true,
 			});
 			return {
 				ok: result.exitCode === 0,
 				output: [result.stdout, result.stderr].filter(Boolean).join('\n'),
-				error: result.exitCode !== 0 ? `exit ${result.exitCode}` : undefined,
+				error: result.timedOut
+					? `Command timed out after ${Math.round(timeoutMs / 1000)}s. Re-run with a larger block_until_ms, or run it in the background.`
+					: result.exitCode !== 0 ? `exit ${result.exitCode}` : undefined,
 			};
 		});
 	},

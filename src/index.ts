@@ -20,12 +20,13 @@ import {
 } from './protocol/index.js';
 import { createDashboardApp } from './dashboard/index.js';
 import { DockerIsolator, LocalProcessIsolator, type Isolator } from './isolation/index.js';
-import { assertAllowedRemote, inspectPreparedWorkspace, prepareWorkspace } from './workspace/index.js';
+import { assertAllowedRemote, inspectPreparedWorkspace, prepareWorkspace, type WorkspacePrepareStage } from './workspace/index.js';
 import { finalizeTaskWorkspace } from './workspace/finalize.js';
 import { runAgentLoop } from './agent/index.js';
 import { approvalClassOf, approvalFingerprint, type AutoApproveSettings } from './policies/index.js';
 import { collectDiagnostics } from './diagnostics.js';
 import { createRateLimiter } from './util/rateLimit.js';
+import { describeShutdown, ShutdownJournal, summarizeError } from './util/processSafety.js';
 import { clearTaskTodos } from './tools/index.js';
 import { rmSync, statSync } from 'node:fs';
 
@@ -70,6 +71,16 @@ interface PendingApproval {
  */
 const MAX_SESSION_ENTRIES = 1_000;
 const MAX_EVENT_ACK_CURSORS = 1_000;
+
+/** `https://github.com/org/repo.git` → `org/repo`, for progress messages. */
+function shortRepoLabel(repoUrl: string): string {
+	try {
+		const path = new URL(repoUrl).pathname.replace(/^\/+/, '').replace(/\.git$/i, '');
+		return path || repoUrl;
+	} catch {
+		return repoUrl;
+	}
+}
 
 function parseAutoApprove(metadata: Record<string, unknown> | undefined): AutoApproveSettings {
 	const raw = metadata?.autoApprove;
@@ -118,9 +129,11 @@ export class RunnerDaemon {
 	private readonly eventAckCursorDevices: string[] = [];
 	private maintenanceTimer?: ReturnType<typeof setInterval>;
 	private httpClose: (() => Promise<void>) | null = null;
+	readonly journal: ShutdownJournal;
 
-	constructor(config?: RunnerConfig) {
+	constructor(config?: RunnerConfig, journal?: ShutdownJournal) {
 		this.config = config ?? loadConfig();
+		this.journal = journal ?? new ShutdownJournal(this.config.dataDir);
 		this.auth = new AuthStore(this.config.dataDir, this.config.sessionSecret);
 		this.tasks = new TaskStore(this.config.dataDir, this.config.leaseTtlMs);
 		this.events = new EventLog(this.config.dataDir);
@@ -138,15 +151,25 @@ export class RunnerDaemon {
 	}
 
 	async start(): Promise<void> {
-		for (const task of this.tasks.listActive()) {
-			const target = canTransition(task.state, 'LOST') ? 'LOST' : 'FAILED';
-			if (canTransition(task.state, target)) {
-				this.tasks.transition(task.taskId, target, 'Runner restarted before this task completed');
-				this.events.append(task.taskId, 'task.recovered', {
-					from: task.state,
-					to: target,
-					reason: 'Runner restarted before this task completed',
-				});
+		const previousShutdown = this.journal.consume();
+		const interrupted = this.tasks.listActive();
+		if (interrupted.length > 0) {
+			const reason = `${describeShutdown(previousShutdown)} Its work was not saved — resubmit to continue.`;
+			console.warn(
+				`[orbit-runner] ${interrupted.length} task(s) were interrupted by the previous stop (${previousShutdown.reason}).`,
+			);
+			for (const task of interrupted) {
+				const target = canTransition(task.state, 'LOST') ? 'LOST' : 'FAILED';
+				if (canTransition(task.state, target)) {
+					this.tasks.transition(task.taskId, target, reason);
+					this.events.append(task.taskId, 'task.recovered', {
+						from: task.state,
+						to: target,
+						reason,
+						shutdown: previousShutdown.reason,
+						shutdownError: previousShutdown.error,
+					});
+				}
 			}
 		}
 		this.dockerOk = await this.isolator.ping();
@@ -226,6 +249,13 @@ export class RunnerDaemon {
 		);
 		await this.transport.start();
 
+		// Warm the task image in the background so the first task does not pay a
+		// multi-minute download. Failures here are non-fatal: executeTask pulls
+		// on demand and reports progress to the editor.
+		if (this.dockerOk) {
+			void this.warmTaskImage();
+		}
+
 		const diag = collectDiagnostics(this.config);
 		console.log(`[orbit-runner] dashboard http://${this.config.bind}:${this.config.httpPort}`);
 		console.log(`[orbit-runner] websocket ws://${this.config.bind}:${this.config.wsPort}/ws`);
@@ -233,9 +263,16 @@ export class RunnerDaemon {
 		console.log('[orbit-runner] UI label: Local | Self-hosted Runner');
 	}
 
-	async stop(): Promise<void> {
+	/**
+	 * @param opts.recordShutdown Pass false when the shutdown journal already
+	 * describes a crash, so draining does not overwrite it with a clean stop.
+	 */
+	async stop(opts: { recordShutdown?: boolean } = {}): Promise<void> {
 		if (this.stopping) return;
 		this.stopping = true;
+		if (opts.recordShutdown !== false) {
+			this.journal.write({ reason: 'clean' });
+		}
 		if (this.maintenanceTimer) clearInterval(this.maintenanceTimer);
 		// Drop pending queue requeues so no task can start after shutdown begins.
 		for (const timer of this.queueRequeueTimers.values()) clearTimeout(timer);
@@ -1051,6 +1088,7 @@ export class RunnerDaemon {
 					deadlineAt,
 					taskAbortController.signal,
 					this.config.credentialedRepositories,
+					(stage) => this.emitPrepareProgress(taskId, stage),
 				);
 			this.tasks.setWorkspace(taskId, prepared.path);
 			if (parentTaskId) this.events.append(taskId, 'task.continued', { parentTaskId });
@@ -1062,6 +1100,12 @@ export class RunnerDaemon {
 				});
 			}
 
+			// The task image is ~1 GB. Pulling it lazily here — with progress — is
+			// far better than letting createTaskContainer fail with a bare
+			// "No such image" on a host that has never run a task.
+			await this.ensureTaskImage(taskId);
+
+			this.emitTaskProgress(taskId, 'container', 'Starting the task container…');
 			const container = await this.isolator.createTaskContainer(
 				{
 					taskId,
@@ -1213,6 +1257,7 @@ export class RunnerDaemon {
 				}
 				const agreedCaps = task.metadata.agreedCapabilities as Partial<Capabilities> | undefined;
 				const allowGitPush = agreedCaps?.git_push !== false;
+				this.emitTaskProgress(taskId, 'finalize', 'Committing changes and preparing the handoff…');
 				const handoff = await finalizeTaskWorkspace({
 					workspacePath: prepared.path,
 					taskId,
@@ -1334,6 +1379,100 @@ export class RunnerDaemon {
 		}
 	}
 
+	/**
+	 * Emits a coarse setup stage. Everything between task creation and the first
+	 * model token used to be silent — on a cold workspace that is routinely a
+	 * minute of clone and container startup with nothing shown to the user.
+	 */
+	private emitTaskProgress(taskId: string, phase: string, message: string, extra?: Record<string, unknown>): void {
+		try {
+			this.events.append(taskId, 'setup.progress', { phase, message, ...extra });
+		} catch (err) {
+			console.warn(`[orbit-runner] failed to record progress for ${taskId}: ${summarizeError(err)}`);
+		}
+	}
+
+	private emitPrepareProgress(taskId: string, stage: WorkspacePrepareStage): void {
+		switch (stage.phase) {
+			case 'clone':
+				this.emitTaskProgress(taskId, 'clone', `Cloning ${shortRepoLabel(stage.repoUrl)}…`, {
+					repoUrl: stage.repoUrl,
+					branch: stage.branch,
+				});
+				return;
+			case 'fetch':
+				this.emitTaskProgress(taskId, 'fetch', 'Fetching the base commit…', { commit: stage.commit });
+				return;
+			case 'checkout':
+				this.emitTaskProgress(taskId, 'checkout', `Checking out ${stage.ref}…`, { ref: stage.ref });
+				return;
+			case 'ready':
+				this.emitTaskProgress(taskId, 'workspace-ready', 'Workspace ready');
+				return;
+		}
+	}
+
+	/**
+	 * Makes sure the task image exists before a container is created, reporting
+	 * download progress. A first pull on a small VPS can take several minutes.
+	 */
+	private async warmTaskImage(): Promise<void> {
+		const image = this.isolator.defaultImage;
+		try {
+			if (await this.isolator.hasImage(image)) {
+				console.log(`[orbit-runner] task image ready: ${image}`);
+				return;
+			}
+			console.log(`[orbit-runner] downloading task image ${image} (first run, this can take several minutes)…`);
+			let lastLogged = -1;
+			await this.isolator.ensureImage(image, (progress) => {
+				if (progress.ratio === undefined) return;
+				const percent = Math.floor(progress.ratio * 100 / 10) * 10;
+				if (percent <= lastLogged) return;
+				lastLogged = percent;
+				console.log(`[orbit-runner] task image download ${percent}%`);
+			});
+			console.log(`[orbit-runner] task image ready: ${image}`);
+		} catch (err) {
+			console.warn(
+				`[orbit-runner] could not pre-download task image ${image}: ${summarizeError(err)}. ` +
+				`The first task will retry. To pre-pull manually: docker pull ${image}`,
+			);
+		}
+	}
+
+	private async ensureTaskImage(taskId: string): Promise<void> {
+		const image = this.isolator.defaultImage;
+		if (await this.isolator.hasImage(image)) return;
+
+		this.emitTaskProgress(taskId, 'image-pull', `Downloading the task image (${image}). This happens once.`, {
+			image,
+		});
+		try {
+			await this.isolator.ensureImage(image, (progress) => {
+				const percent = progress.ratio === undefined ? undefined : Math.round(progress.ratio * 100);
+				this.emitTaskProgress(
+					taskId,
+					'image-pull',
+					percent === undefined
+						? `Downloading the task image (${image})…`
+						: `Downloading the task image (${image}) — ${percent}%`,
+					{
+						image,
+						percent,
+						downloadedBytes: progress.downloadedBytes,
+						totalBytes: progress.totalBytes,
+					},
+				);
+			});
+		} catch (err) {
+			throw new Error(
+				`Could not download the task image "${image}": ${summarizeError(err)}. ` +
+				`Check that Docker on the runner host has network access, or pre-pull it with: docker pull ${image}`,
+			);
+		}
+	}
+
 	private pruneOldWorkspaces(): void {
 		const retentionDays = this.config.workspaceRetentionDays;
 		if (!retentionDays || retentionDays <= 0) return;
@@ -1350,15 +1489,25 @@ export class RunnerDaemon {
 
 	private startTaskExecution(taskId: string): void {
 		if (this.stopping || this.activeExecutions.has(taskId)) return;
-		const execution = this.executeTask(taskId).finally(() => {
-			if (this.activeExecutions.get(taskId) === execution) this.activeExecutions.delete(taskId);
-		});
+		const execution = this.executeTask(taskId)
+			.catch((err) => {
+				// executeTask handles its own failures; anything escaping here would
+				// otherwise reject unhandled and take the whole daemon down.
+				const message = err instanceof Error ? err.message : String(err);
+				console.error(`[orbit-runner] task ${taskId} execution escaped error handling: ${message}`);
+				try {
+					this.events.append(taskId, 'task.error', { message });
+				} catch { /* event log already reported */ }
+			})
+			.finally(() => {
+				if (this.activeExecutions.get(taskId) === execution) this.activeExecutions.delete(taskId);
+			});
 		this.activeExecutions.set(taskId, execution);
 	}
 }
 
-export async function startDaemon(config?: RunnerConfig): Promise<RunnerDaemon> {
-	const daemon = new RunnerDaemon(config);
+export async function startDaemon(config?: RunnerConfig, journal?: ShutdownJournal): Promise<RunnerDaemon> {
+	const daemon = new RunnerDaemon(config, journal);
 	await daemon.start();
 	return daemon;
 }

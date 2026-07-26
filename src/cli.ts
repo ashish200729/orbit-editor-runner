@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { loadConfig } from './config.js';
-import { startDaemon } from './index.js';
+import { startDaemon, type RunnerDaemon } from './index.js';
+import { installProcessSafetyNets, ShutdownJournal, summarizeError } from './util/processSafety.js';
 
 function printHelp(): void {
 	console.log(`orbit-runner — self-hosted remote agent runner for Orbit Editor
@@ -32,10 +33,35 @@ async function main(): Promise<void> {
 			return;
 		case 'start': {
 			const config = loadConfig();
-			const daemon = await startDaemon(config);
+			const journal = new ShutdownJournal(config.dataDir);
+
+			// Installed before the daemon boots so a startup fault is recorded too.
+			let daemon: RunnerDaemon | null = null;
+			installProcessSafetyNets({
+				journal,
+				onFatal: async () => {
+					await daemon?.stop({ recordShutdown: false });
+				},
+			});
+
+			try {
+				daemon = await startDaemon(config, journal);
+			} catch (err) {
+				journal.write({ reason: 'crash', error: summarizeError(err), source: 'startup' });
+				throw err;
+			}
+
+			const activeDaemon = daemon;
+			let shuttingDown = false;
 			const shutdown = async () => {
+				if (shuttingDown) return;
+				shuttingDown = true;
 				console.log('\n[orbit-runner] shutting down…');
-				await daemon.stop();
+				try {
+					await activeDaemon.stop();
+				} catch (err) {
+					console.error(`[orbit-runner] shutdown error: ${summarizeError(err)}`);
+				}
 				process.exit(0);
 			};
 			process.on('SIGINT', () => void shutdown());
